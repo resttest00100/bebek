@@ -1,7 +1,7 @@
 name: guvenli_bebek_kamera
-description: Sunucusuz doğrudan bağlantı hedefli Android bebek izleme uygulaması.
+description: Sunucusuz doğrudan bağlantı hedefli Android bebek izleme uygulaması. Redmi/MIUI ve Android 13+ için güçlendirilmiş.
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -13,6 +13,8 @@ dependencies:
   permission_handler: ^11.3.1
   qr_flutter: ^4.1.0
   mobile_scanner: ^6.0.2
+  wakelock_plus: ^1.2.8
+  flutter_foreground_task: ^8.14.0
 
 dev_dependencies:
   flutter_test:
