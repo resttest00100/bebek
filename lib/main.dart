@@ -38,8 +38,12 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    localRenderer.initialize();
-    remoteRenderer.initialize();
+    _initializeRenderers();
+  }
+
+  Future<void> _initializeRenderers() async {
+    await localRenderer.initialize();
+    await remoteRenderer.initialize();
   }
 
   @override
@@ -165,10 +169,18 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> stopAll() async {
     await peer?.close(); peer = null;
-    localStream?.getTracks().forEach((track) {\n      track.stop();\n    });
+    localStream?.getTracks().forEach((track) {
+      track.stop();
+    });
     await localStream?.dispose(); localStream = null;
     localRenderer.srcObject = null; remoteRenderer.srcObject = null;
-    setState(() { signal = null; role = null; status = 'Bağlantı durduruldu'; });
+    if (mounted) {
+      setState(() {
+        signal = null;
+        role = null;
+        status = 'Bağlantı durduruldu';
+      });
+    }
   }
 
   @override
