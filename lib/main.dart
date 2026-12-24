@@ -165,7 +165,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> stopAll() async {
     await peer?.close(); peer = null;
-    await localStream?.getTracks().forEach((t) => t.stop());
+    for (final track in localStream?.getTracks() ?? <MediaStreamTrack>[]) {\n      track.stop();\n    }
     await localStream?.dispose(); localStream = null;
     localRenderer.srcObject = null; remoteRenderer.srcObject = null;
     setState(() { signal = null; role = null; status = 'Bağlantı durduruldu'; });
