@@ -2,9 +2,7 @@ name: Android APK Build
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -39,15 +37,38 @@ jobs:
             flutter create --platforms=android --org com.guvenlibebekkamera .
           fi
 
+      - name: Add Android camera and microphone permissions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          permissions = [
+              '    <uses-permission android:name="android.permission.INTERNET"/>',
+              '    <uses-permission android:name="android.permission.CAMERA"/>',
+              '    <uses-permission android:name="android.permission.RECORD_AUDIO"/>',
+              '    <uses-feature android:name="android.hardware.camera" android:required="false"/>',
+              '    <uses-feature android:name="android.hardware.microphone" android:required="false"/>',
+          ]
+          marker = '<application'
+          missing = [x for x in permissions if x.split('android:name="')[1].split('"')[0] not in s]
+          if missing:
+              s = s.replace(marker, "\\n".join(missing) + "\\n    " + marker, 1)
+              p.write_text(s)
+          PY
+
       - name: Restore Flutter packages
         run: flutter pub get
 
-      # Format the source instead of failing the build when formatting changes are needed.
       - name: Format Dart source
-        run: dart format lib
+        run: dart format lib test
 
       - name: Analyze Flutter project
-        run: flutter analyze
+        run: flutter analyze --no-pub
+
+      - name: Run tests
+        run: flutter test
 
       - name: Build release APK
         run: flutter build apk --release
