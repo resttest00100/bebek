@@ -1,4 +1,4 @@
-# Güvenli Bebek Kamera (v1.1)
+# Güvenli Bebek Kamera (v1.2)
 
 Flutter tabanlı, sunucusuz (WebRTC + QR eşleştirme) Android bebek kamerası.
 
@@ -14,6 +14,12 @@ Flutter tabanlı, sunucusuz (WebRTC + QR eşleştirme) Android bebek kamerası.
 | Hata mesajları belirsizdi | Türkçe, anlaşılır durum mesajları |
 | QR çok uzun / okunmuyordu | Kopyala-yapıştır yedek yolu eklendi |
 | İzinler yetersiz / kalıcı red | Ayarlara yönlendirme + POST_NOTIFICATIONS |
+
+## v1.2
+- Eşleştirme kodu sıkıştırıldı (QR'a sığar); eski kodlarla uyumsuz, iki telefona da yeni APK kurun.
+- Yanıt okutulurken kamera serbest bırakılır.
+- Ön plan servisi manifest'e eklendi.
+- İzleyiciden: kamera aç/kapat, fener, ön/arka, konuş.
 
 ## Derleme
 
