@@ -28,6 +28,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.29.3'
           cache: true
 
       - name: Generate Android platform project if missing
@@ -80,7 +81,24 @@ jobs:
           if 'android:usesCleartextTraffic' not in s:
               s = s.replace('<application', '<application\n        android:usesCleartextTraffic="true"', 1)
 
+          if 'flutter_foreground_task.service.ForegroundService' not in s:
+              s = s.replace('</application>',
+                  '    <service android:name="com.pravera.flutter_foreground_task.service.ForegroundService" '
+                  'android:foregroundServiceType="camera|microphone" android:exported="false"/>\n'
+                  '    </application>', 1)
+          s = s.replace('android:label="guvenli_bebek_kamera"', 'android:label="Güvenli Bebek Kamera"')
+
           p.write_text(s)
+
+          # Release derlemesinde WebRTC sınıfları silinmesin
+          Path("android/app/proguard-rules.pro").write_text(
+              "-keep class org.webrtc.** { *; }\n-keep class com.cloudwebrtc.webrtc.** { *; }\n")
+
+          # Ön plan servisi eklentisi yeni Kotlin ister
+          for name in ["android/settings.gradle", "android/settings.gradle.kts"]:
+              k = Path(name)
+              if k.exists():
+                  k.write_text(re.sub(r'(org\.jetbrains\.kotlin\.android"\)? version ")[\d.]+', r'\g<1>2.1.0', k.read_text()))
           print("AndroidManifest updated")
 
           for gradle_path in [Path("android/app/build.gradle"), Path("android/app/build.gradle.kts")]:
@@ -88,6 +106,7 @@ jobs:
                   g = gradle_path.read_text()
                   g = re.sub(r'minSdk\s*=?\s*\d+', 'minSdk = 24', g)
                   g = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 24', g)
+                  g = g.replace('flutter.ndkVersion', '"27.0.12077973"')
                   gradle_path.write_text(g)
                   print(f"Updated {gradle_path}")
           PY
