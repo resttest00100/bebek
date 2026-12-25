@@ -104,8 +104,9 @@ jobs:
           for gradle_path in [Path("android/app/build.gradle"), Path("android/app/build.gradle.kts")]:
               if gradle_path.exists():
                   g = gradle_path.read_text()
-                  g = re.sub(r'minSdk\s*=?\s*\d+', 'minSdk = 24', g)
-                  g = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 24', g)
+                  g = re.sub(r'\bminSdk(Version)?\b(\s*=\s*|\s+)[\w.]+', 'minSdk = 24', g)
+                  g = re.sub(r'\bcompileSdk(Version)?\b(\s*=\s*|\s+)[\w.]+', 'compileSdk = 36', g)
+                  assert 'minSdk = 24' in g and 'compileSdk = 36' in g, 'SDK ayari uygulanamadi'
                   g = g.replace('flutter.ndkVersion', '"27.0.12077973"')
                   gradle_path.write_text(g)
                   print(f"Updated {gradle_path}")
