@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show gzip;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -50,6 +51,46 @@ class _CameraTaskHandler extends TaskHandler {
   void onReceiveData(Object data) {}
 }
 
+/// QR'a sığması için yalnızca Opus ses ve VP8 görüntü bırakılır.
+String slimSdp(String sdp) {
+  final sections = sdp.split(RegExp(r'(?=^m=)', multiLine: true));
+  return sections.map((section) {
+    final codec = section.startsWith('m=audio')
+        ? 'opus'
+        : section.startsWith('m=video')
+            ? 'VP8'
+            : null;
+    if (codec == null) return section;
+    final keep = RegExp('a=rtpmap:(\\d+) $codec/', caseSensitive: false)
+        .allMatches(section)
+        .map((m) => m[1]!)
+        .toSet();
+    if (keep.isEmpty) return section;
+    for (final m in RegExp(r'a=fmtp:(\d+) apt=(\d+)').allMatches(section).toList()) {
+      if (keep.contains(m[2])) keep.add(m[1]!);
+    }
+    final lines = section.split('\r\n').where((line) {
+      if (line.startsWith('a=extmap')) return false;
+      final m = RegExp(r'^a=(?:rtpmap|fmtp|rtcp-fb):(\d+)').firstMatch(line);
+      return m == null || keep.contains(m[1]);
+    }).toList();
+    final head = lines.first.split(' ');
+    lines[0] = [...head.take(3), ...head.skip(3).where(keep.contains)].join(' ');
+    return lines.join('\r\n');
+  }).join();
+}
+
+String encodeSignal(String type, String sdp) {
+  final clean = sdp.split('\r\n').where((l) => !(l.startsWith('a=candidate') && l.toLowerCase().contains(' tcp '))).join('\r\n');
+  return 'BK1:${base64Encode(gzip.encode(utf8.encode(jsonEncode({'type': type, 'sdp': clean}))))}';
+}
+
+Map<String, dynamic> decodeSignal(String raw) {
+  final text = raw.trim();
+  if (!text.startsWith('BK1:')) throw const FormatException('Bu uygulamanın eşleştirme kodu değil');
+  return jsonDecode(utf8.decode(gzip.decode(base64Decode(text.substring(4))))) as Map<String, dynamic>;
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -70,6 +111,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool screenOn = false;
   Timer? _statusTimer;
   String iceState = '-';
+  RTCDataChannel? control;
+  RTCRtpSender? videoSender;
+  MediaStream? videoStream;
+  late final Future<void> _renderersReady;
+  String facing = 'environment';
+  bool cameraOn = true;
+  bool torchOn = false;
+  bool talking = false;
   String gatherState = '-';
 
   // Daha güvenilir STUN listesi (Google + alternatifler)
@@ -84,7 +133,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _initRenderers();
+    _renderersReady = _initRenderers();
     _initForegroundTask();
   }
 
@@ -141,8 +190,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     localStream?.getTracks().forEach((t) => t.stop());
     await localStream?.dispose();
     localStream = null;
+    await videoStream?.dispose();
+    videoStream = null;
+    videoSender = null;
+    control = null;
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
+    cameraOn = true;
+    torchOn = false;
+    talking = false;
+    facing = 'environment';
     if (screenOn) {
       await WakelockPlus.disable();
       screenOn = false;
@@ -153,11 +210,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<bool> askPermissions({required bool camera}) async {
     final requests = <Permission>[
       Permission.microphone,
-      Permission.notification, // Android 13+ bildirim izni
+      Permission.camera, // izleyicide QR okutmak için
     ];
-    if (camera) {
-      requests.add(Permission.camera);
-    }
+    await Permission.notification.request(); // reddedilse de yayın çalışır
 
     final statuses = await requests.request();
     final allGranted = statuses.values.every((s) => s.isGranted);
@@ -171,7 +226,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           builder: (ctx) => AlertDialog(
             title: const Text('İzin gerekli'),
             content: const Text(
-              'Kamera / mikrofon / bildirim izinleri verilmedi. '
+              'Kamera / mikrofon izinleri verilmedi. '
               'Uygulama ayarlarından izinleri açmanız gerekiyor.\n\n'
               'Redmi/MIUI: Ayarlar → Uygulamalar → Güvenli Bebek Kamera → İzinler',
             ),
@@ -226,6 +281,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     pc.onTrack = (event) {
       if (event.streams.isNotEmpty) {
         remoteRenderer.srcObject = event.streams.first;
+        Helper.setSpeakerphoneOn(true);
         if (mounted) setState(() => status = 'Canlı görüntü/ses alınıyor');
       }
     };
@@ -304,6 +360,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await _startForegroundService();
 
       // Düşük kaynaklı ayarlar (eski telefonlar + stabilite)
+      await _renderersReady;
       localStream = await navigator.mediaDevices.getUserMedia({
         'audio': {
           'echoCancellation': true,
@@ -323,14 +380,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final pc = await createPeer();
 
       for (final track in localStream!.getTracks()) {
-        await pc.addTrack(track, localStream!);
+        final sender = await pc.addTrack(track, localStream!);
+        if (track.kind == 'video') videoSender = sender;
       }
+      control = await pc.createDataChannel('kontrol', RTCDataChannelInit());
+      _listenControl(control!);
 
-      final offer = await pc.createOffer({
-        'offerToReceiveAudio': true,
-        'offerToReceiveVideo': false,
-      });
-      await pc.setLocalDescription(offer);
+      final offer = await pc.createOffer();
+      await pc.setLocalDescription(RTCSessionDescription(slimSdp(offer.sdp!), 'offer'));
 
       setState(() => status = 'Ağ adayları toplanıyor (ICE)...');
 
@@ -339,11 +396,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         throw Exception('SDP oluşturulamadı');
       }
 
-      signal = jsonEncode({
-        'type': 'offer',
-        'sdp': desc!.sdp,
-        'v': 2,
-      });
+      signal = encodeSignal('offer', desc!.sdp!);
 
       setState(() {
         status = 'Kamera açık. Aşağıdaki QR kodu izleyici telefona okutun.';
@@ -376,7 +429,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> acceptAnswer(String raw) async {
     try {
-      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final data = decodeSignal(raw);
       if (data['type'] != 'answer' || data['sdp'] == null) {
         setState(() => status = 'Geçerli bir yanıt kodu değil. İzleyici telefonundan üretilen QR\'ı okutun.');
         return;
@@ -393,8 +446,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> startViewer() async {
-    if (!await askPermissions(camera: false)) {
-      setState(() => status = 'Mikrofon izni gerekli (ses için).');
+    if (!await askPermissions(camera: false) && !await Permission.camera.isGranted) {
+      setState(() => status = 'QR okutmak için kamera izni gerekli.');
       return;
     }
 
@@ -408,28 +461,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     try {
       final pc = await createPeer();
 
-      // İzleyici: video al, ses hem al hem gönder (karşılıklı konuşma için)
-      await pc.addTransceiver(
-        kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
-        init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendRecv),
-      );
-      await pc.addTransceiver(
-        kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
-        init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
-      );
-
-      // İzleyici de mikrofon açabilir (bebek odasına ses göndermek için)
-      try {
-        final micStream = await navigator.mediaDevices.getUserMedia({
-          'audio': true,
-          'video': false,
-        });
-        for (final track in micStream.getAudioTracks()) {
-          await pc.addTrack(track, micStream);
-        }
-      } catch (_) {
-        // Mikrofon opsiyonel
-      }
+      await _renderersReady;
+      pc.onDataChannel = (channel) {
+        control = channel;
+        _listenControl(channel);
+      };
 
       final offerRaw = await Navigator.push<String>(
         context,
@@ -444,12 +480,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return;
       }
 
-      final offer = jsonDecode(offerRaw) as Map<String, dynamic>;
+      final offer = decodeSignal(offerRaw);
       if (offer['type'] != 'offer' || offer['sdp'] == null) {
         throw Exception('Geçersiz teklif QR kodu');
       }
 
       await pc.setRemoteDescription(RTCSessionDescription(offer['sdp'] as String, 'offer'));
+
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({'audio': true, 'video': false});
+        for (final track in localStream!.getAudioTracks()) {
+          track.enabled = false; // "Konuş" düğmesiyle açılır
+          await pc.addTrack(track, localStream!);
+        }
+      } catch (_) {
+        // Mikrofon isteğe bağlı
+      }
 
       final answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
@@ -459,11 +505,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final desc = await _waitForIceGathering(pc);
       if (desc?.sdp == null) throw Exception('Yanıt SDP oluşturulamadı');
 
-      signal = jsonEncode({
-        'type': 'answer',
-        'sdp': desc!.sdp,
-        'v': 2,
-      });
+      signal = encodeSignal('answer', desc!.sdp!);
 
       setState(() => status = 'Yanıt hazır. Bu QR kodu şimdi kamera telefonuna okutun.');
     } catch (e, st) {
@@ -477,11 +519,94 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> scanAnswer() async {
+    await _setCamera(false);
+    if (!mounted) return;
     final raw = await Navigator.push<String>(
       context,
       MaterialPageRoute(builder: (_) => const ScanPage()),
     );
+    await Future<void>.delayed(const Duration(milliseconds: 800)); // tarayıcı kamerayı bıraksın
+    await _setCamera(true);
     if (raw != null) await acceptAnswer(raw);
+  }
+
+  /// Kamera donanımını gerçekten kapatır / yeniden açar (ses açık kalır).
+  Future<void> _setCamera(bool on) async {
+    if (on == cameraOn || videoSender == null) return;
+    try {
+      if (on) {
+        videoStream = await navigator.mediaDevices.getUserMedia({
+          'audio': false,
+          'video': {
+            'facingMode': facing,
+            'width': {'ideal': 960},
+            'height': {'ideal': 540},
+            'frameRate': {'ideal': 15},
+          },
+        });
+        await videoSender!.replaceTrack(videoStream!.getVideoTracks().first);
+        localRenderer.srcObject = videoStream;
+      } else {
+        final track = videoSender!.track;
+        await videoSender!.replaceTrack(null);
+        localRenderer.srcObject = null;
+        if (track != null) {
+          try {
+            await localStream?.removeTrack(track);
+          } catch (_) {}
+          await track.stop();
+        }
+        torchOn = false;
+      }
+      cameraOn = on;
+    } catch (e) {
+      status = 'Kamera ${on ? 'açılamadı' : 'kapatılamadı'}: $e';
+    }
+    if (mounted) setState(() {});
+  }
+
+  /// Kamera telefonu komutları uygular ve durumu geri bildirir.
+  void _listenControl(RTCDataChannel channel) {
+    channel.onDataChannelState = (state) {
+      if (state == RTCDataChannelState.RTCDataChannelOpen && role == 'camera') _sendState();
+      if (mounted) setState(() {});
+    };
+    channel.onMessage = (message) async {
+      if (role == 'camera') {
+        try {
+          if (message.text == 'camera') await _setCamera(!cameraOn);
+          final track = videoSender?.track;
+          if (cameraOn && track != null) {
+            if (message.text == 'torch' && await track.hasTorch()) {
+              await track.setTorch(!torchOn);
+              torchOn = !torchOn;
+            }
+            if (message.text == 'switch') {
+              await Helper.switchCamera(track);
+              facing = facing == 'environment' ? 'user' : 'environment';
+              torchOn = false;
+            }
+          }
+        } catch (e) {
+          debugPrint('Komut hatası: $e');
+        }
+        _sendState();
+      } else {
+        final data = jsonDecode(message.text) as Map<String, dynamic>;
+        cameraOn = data['camera'] == true;
+        torchOn = data['torch'] == true;
+      }
+      if (mounted) setState(() {});
+    };
+  }
+
+  void _send(String text) => control?.send(RTCDataChannelMessage(text));
+
+  void _sendState() => _send(jsonEncode({'camera': cameraOn, 'torch': torchOn}));
+
+  void _toggleTalk() {
+    setState(() => talking = !talking);
+    localStream?.getAudioTracks().forEach((t) => t.enabled = talking);
   }
 
   Future<void> pasteSignalAndAccept() async {
@@ -594,7 +719,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             if (isCamera) _videoBox('Kamera önizlemesi (bu cihaz)', localRenderer),
             _videoBox(isCamera ? 'İzleyiciden gelen ses/görüntü' : 'Bebek kamerası', remoteRenderer),
 
-            if (signal != null) ...[
+            if (!isCamera && control?.state == RTCDataChannelState.RTCDataChannelOpen) ...[
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                FilledButton.icon(
+                  onPressed: () => _send('camera'),
+                  icon: Icon(cameraOn ? Icons.videocam_off : Icons.videocam),
+                  label: Text(cameraOn ? 'Kamerayı kapat' : 'Kamerayı aç'),
+                ),
+                OutlinedButton(
+                  onPressed: cameraOn ? () => _send('torch') : null,
+                  child: Text(torchOn ? 'Feneri söndür' : 'Feneri yak'),
+                ),
+                OutlinedButton(onPressed: cameraOn ? () => _send('switch') : null, child: const Text('Ön/arka')),
+                OutlinedButton(onPressed: _toggleTalk, child: Text(talking ? 'Mikrofonu kapat' : 'Konuş')),
+              ]),
+              const SizedBox(height: 10),
+            ],
+            if (signal != null && control?.state != RTCDataChannelState.RTCDataChannelOpen) ...[
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(12),
@@ -607,8 +748,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       const SizedBox(height: 8),
                       QrImageView(
                         data: signal!,
-                        size: 240,
-                        errorCorrectionLevel: QrErrorCorrectLevel.M,
+                        backgroundColor: Colors.white,
+                        errorCorrectionLevel: QrErrorCorrectLevel.L,
+                        errorStateBuilder: (_, __) => const Text('Kod QR için çok uzun, "Kodu kopyala" düğmesini kullanın.'),
                       ),
                       const SizedBox(height: 8),
                       // QR çok uzun olursa yedek: metin kopyalama
@@ -755,6 +897,20 @@ class _ScanPageState extends State<ScanPage> {
         title: const Text('QR kodu okut'),
         actions: [
           IconButton(
+            tooltip: 'Kodu yapıştır',
+            icon: const Icon(Icons.paste),
+            onPressed: () async {
+              final text = (await Clipboard.getData('text/plain'))?.text?.trim();
+              if (!context.mounted || _handled) return;
+              if (text != null && text.startsWith('BK1:')) {
+                _handled = true;
+                Navigator.pop(context, text);
+              } else {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Panoda geçerli kod yok')));
+              }
+            },
+          ),
+          IconButton(
             icon: const Icon(Icons.flash_on),
             onPressed: () => _controller.toggleTorch(),
           ),
@@ -767,7 +923,7 @@ class _ScanPageState extends State<ScanPage> {
             onDetect: (capture) {
               if (_handled) return;
               final value = capture.barcodes.firstOrNull?.rawValue;
-              if (value != null && value.contains('"sdp"') && context.mounted) {
+              if (value != null && value.startsWith('BK1:') && context.mounted) {
                 _handled = true;
                 Navigator.pop(context, value);
               }
